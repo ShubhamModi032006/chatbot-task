@@ -69,83 +69,133 @@ chatbot/
 
 ---
 
-## Request & System Flow Structure
-
-When a user sends a message in `ChatPage.jsx`, the request flows through the Express API, intent router, external APIs (Groq LLM, Serper Search, Google Calendar), and MongoDB before streaming back over SSE:
+## Request Flow Structure
 
 ```mermaid
 flowchart TD
-    User["React Client (ChatPage.jsx)"] -->|"POST /api/chats/:id/messages (SSE)"| Express["Express Server (server/index.js)"]
-    Express -->|"Helmet, CORS, Cookie-Parser, Rate Limiter"| Auth["Auth Middleware (middleware/auth.js)"]
-    Auth -->|"JWT Validated"| ChatRoute["Chat Route (routes/chats.js)"]
+    A["1. User sends message (React Frontend)"] --> B["2. Express API + Auth Check"]
+    B --> C["3. Load Chat History & Memories (MongoDB)"]
+    C --> D["4. Intent Router (Groq LLM)"]
 
-    ChatRoute -->|"1. Save user message & load context"| DB[("MongoDB: Chat, Message, Memory")]
-    ChatRoute -->|"2. Summarize older msgs if needed"| MemSvc["Memory Service (memoryService.js)"]
-    MemSvc -->|"Summarize batch"| GroqLLM["Groq LLM API (services/groq.js)"]
+    D -->|"Needs live info / images"| E["Serper Search API (Web & Images)"]
+    D -->|"Needs schedule / events"| F["Google Calendar API (Read / Confirm Write)"]
+    D -->|"Normal chat / remember fact"| G["Groq LLM + Memory (MongoDB)"]
 
-    ChatRoute -->|"3. classifyUserIntent()"| GroqLLM
-    GroqLLM -->|"Intent: chat | search_web | search_images | calendar"| Router{"Intent Router"}
+    E --> H["5. Groq LLM writes final answer"]
+    F --> H
+    G --> H
 
-    Router -->|"search_web / search_images"| SerperTool["Search Tools (tools/searchTools.js)"]
-    SerperTool -->|"5-min Cache & 40/day limit"| SerperAPI["Serper API (google.serper.dev)"]
-    SerperAPI -->|"Sources / Images via SSE"| User
-
-    Router -->|"calendar"| CalFilter["Filter Calendar & Memory Tools"]
-    Router -->|"chat"| AllTools["Enable All Tools"]
-
-    SerperTool -->|"Inject search context"| ToolLoop
-    CalFilter --> ToolLoop
-    AllTools --> ToolLoop
-
-    subgraph ToolLoop["4. Streaming & Tool-Calling Loop (up to 3 rounds)"]
-        Stream["streamChatCompletion() -> Groq LLM"] -->|"delta tokens (SSE)"| User
-        Stream -->|"tool_calls"| Dispatcher["Tool Dispatcher (tools/index.js)"]
-        Dispatcher -->|"search_web / search_images"| SerperAPI
-        Dispatcher -->|"save_memory"| DB
-        Dispatcher -->|"list_events / check_free_time"| GCalAPI["Google Calendar API v3 (services/googleCalendar.js)"]
-        Dispatcher -->|"create_event / update_event"| PendingDB[("MongoDB: PendingAction")]
-        PendingDB -->|"pending_action event (SSE)"| User
-    end
-
-    ToolLoop -->|"5. Save final assistant message"| DB
-    ToolLoop -->|"done event (SSE)"| User
-
-    User -->|"User clicks Confirm on PendingActionCard"| CalRoute["Calendar Route (routes/calendar.js)"]
-    CalRoute -->|"Decrypt refresh token (utils/crypto.js)"| GCalAPI
-    GCalAPI -->|"Create / Update Event"| CalRoute
+    H -->|"6. Stream reply live (SSE) & save to MongoDB"| A
 ```
 
-### Step-by-Step Request Lifecycle
+### How a Request Flows (Step-by-Step)
 
-1. **Client Request**: `ChatPage.jsx` sends `POST /api/chats/:id/messages` (using `id = "new"` for a new conversation) with `{ content }` and opens an SSE stream.
-2. **Security & Auth**: `server/index.js` applies `helmet`, `cors`, `cookie-parser`, and `messageLimiter` (20 req/min). `requireAuth` validates the HTTP-only JWT cookie.
-3. **Persistence & Memory Context**:
-   - The user message is saved to MongoDB (`Message`).
-   - `memoryService.js` checks if older messages need rolling summarization via Groq and loads up to 15 user `Memory` records plus the last 10 messages into the system prompt.
-4. **Intent Classification (`classifyUserIntent`)**:
-   - `services/groq.js` classifies the message into one of four routes: `search_web`, `search_images`, `calendar`, or `chat`.
-   - **`search_web` / `search_images`**: Calls `services/serper.js` (`https://google.serper.dev/search` or `/images`) with a 5-minute in-memory cache and a 40 requests/day per-user cap, emits `sources` or `images` over SSE, and injects the results into the LLM context.
-   - **`calendar`**: Restricts active tools to calendar & memory tools (`list_events`, `check_free_time`, `create_event`, `update_event`, `save_memory`).
-   - **`chat`**: Exposes all registered tools to the LLM.
-5. **Streaming & Tool-Calling Loop (`MAX_TOOL_ROUNDS = 3`)**:
-   - `streamChatCompletion` streams tokens from Groq to the client as `delta` SSE events.
-   - If the LLM invokes tools, `tools/index.js` executes them server-side:
-     - **Calendar reads** (`list_events`, `check_free_time`) decrypt the user's OAuth refresh token via `utils/crypto.js` and query Google Calendar v3.
-     - **Calendar writes** (`create_event`, `update_event`) create a `PendingAction` document in MongoDB and emit a `pending_action` SSE event so the user can **Confirm**, **Edit**, or **Cancel** in `PendingActionCard.jsx` before any change hits Google Calendar.
-     - **Memory writes** (`save_memory`) upsert key-value memories in MongoDB and emit `memory_updated`.
-6. **Completion**: The final assistant message (with `sources`, `images`, and `pendingActions` references) is saved to MongoDB, and a `done` SSE event closes the stream.
+1. **User Request**: The user types a message in `ChatPage.jsx`, which sends `POST /api/chats/:id/messages` (or `id = "new"` for a new chat).
+2. **Auth & Context**: `requireAuth` validates the JWT cookie, and the server loads recent messages and saved user memories from **MongoDB**.
+3. **Smart Routing (`classifyUserIntent`)**: **Groq LLM** checks what the user is asking for and routes the request:
+   - **Web / Image Search** → Calls **Serper API** (`searchWeb` / `searchImages`) to fetch live links or images.
+   - **Calendar** → Calls **Google Calendar API** (`listEvents` / `checkFreeTime`) to read schedule data, or creates a `PendingAction` card (`Confirm / Edit / Cancel`) before creating/updating any event.
+   - **Normal Chat / Memory** → Answers directly or saves important user facts to **MongoDB** (`save_memory`).
+4. **Live Reply**: **Groq LLM** (`streamChatCompletion`) combines any tool results into a final response, streams it live back to the browser via **SSE**, and saves the message in **MongoDB**.
 
 ---
 
-## API Endpoints Overview
+## Backend Routes & Functions
 
-| Prefix | Purpose |
+### 1. API Routes (`server/routes/`)
+
+#### Health (`server/index.js`)
+| Method & Path | Purpose |
 | :--- | :--- |
-| `GET /api/health` | Server health check |
-| `/api/auth` | User signup, login, logout, and current session (`/me`) |
-| `/api/chats` | Create/list/delete chats, fetch messages, and stream AI replies (`POST /:id/messages`) |
-| `/api/memories` | List, create, update, and delete persistent user memories |
-| `/api/calendar` | Google Calendar OAuth 2.0 flow (`/connect`, `/callback`, `/disconnect`), timezone sync, and pending action confirm/edit/cancel |
+| `GET /api/health` | Health check returning `{ status: 'ok' }` |
+
+#### Auth (`server/routes/auth.js` → `/api/auth`)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /api/auth/signup` | Register a new user, hash password, and set HTTP-only JWT cookie |
+| `POST /api/auth/login` | Verify credentials and set HTTP-only JWT cookie |
+| `POST /api/auth/logout` | Clear the auth cookie |
+| `GET /api/auth/me` | Return the currently logged-in user (protected by `requireAuth`) |
+
+#### Chats (`server/routes/chats.js` → `/api/chats`)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /api/chats` | Create a new chat |
+| `GET /api/chats` | List all chats for the logged-in user |
+| `GET /api/chats/:id/messages` | Load a chat and all its messages (with populated `pendingActions`) |
+| `DELETE /api/chats/:id` | Delete a chat and all of its messages |
+| `POST /api/chats/:id/messages` | Save user message, route intent, run LLM/tools, and stream reply via SSE |
+
+#### Memories (`server/routes/memories.js` → `/api/memories`)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /api/memories` | List all saved memories for the logged-in user |
+| `PUT /api/memories/:id` | Update a specific memory's key or value |
+| `DELETE /api/memories/:id` | Delete a specific memory |
+
+#### Calendar (`server/routes/calendar.js` → `/api/calendar`)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /api/calendar/status` | Check if Google Calendar is connected, needs reconnect, and user timezone |
+| `POST /api/calendar/timezone` | Save the browser's IANA timezone to the user profile |
+| `GET /api/calendar/connect` | Generate Google OAuth 2.0 URL with signed `state` cookie |
+| `GET /api/calendar/callback` | Verify OAuth `state`, encrypt refresh token, and redirect back to client |
+| `POST /api/calendar/disconnect` | Remove encrypted Google refresh token from the user record |
+| `PUT /api/calendar/pending/:id` | Edit a pending calendar event before confirming |
+| `POST /api/calendar/pending/:id/confirm` | Confirm and execute a pending `create_event` or `update_event` on Google Calendar |
+| `POST /api/calendar/pending/:id/cancel` | Cancel a pending calendar action |
+
+---
+
+### 2. LLM & Memory Functions (`server/services/groq.js`, `server/services/memoryService.js`)
+
+| Function | File | Purpose |
+| :--- | :--- | :--- |
+| `getGroqClient()` | `services/groq.js` | Lazily initializes the Groq SDK client using `GROQ_API_KEY` |
+| `classifyUserIntent({ userMessage })` | `services/groq.js` | Classifies user input into `chat`, `search_web`, `search_images`, or `calendar` |
+| `streamChatCompletion({ messages, tools, signal })` | `services/groq.js` | Streams chat completions and tool calls from Groq (`GROQ_MODEL`) |
+| `summarizeMessages({ existingSummary, messagesToSummarize })` | `services/groq.js` | Summarizes older chat messages into 3–5 bullet points to save tokens |
+| `getFriendlyGroqError(error)` | `services/groq.js` | Maps Groq API errors (such as 429 rate limits) to user-friendly messages |
+| `updateChatSummaryIfNeeded(chat)` | `services/memoryService.js` | Triggers batch summarization when a chat grows past recent message limits |
+| `buildSystemPrompt({ memories, summary, timezone })` | `services/memoryService.js` | Builds the system prompt with user memories, chat summary, and timezone |
+
+---
+
+### 3. Serper Search Functions (`server/services/serper.js`, `server/tools/searchTools.js`)
+
+| Function | File | Purpose |
+| :--- | :--- | :--- |
+| `searchWeb(query, userId)` | `services/serper.js` | Queries `google.serper.dev/search` (up to 5 results, 5-min cache, 40/day limit) |
+| `searchImages(query, userId)` | `services/serper.js` | Queries `google.serper.dev/images` with SafeSearch (up to 6 images, 5-min cache) |
+| `runSearchWeb(args, { userId })` | `tools/searchTools.js` | Tool wrapper returning formatted web results + `sources` for SSE |
+| `runSearchImages(args, { userId })` | `tools/searchTools.js` | Tool wrapper returning image URLs + `images` for SSE |
+
+---
+
+### 4. Google Calendar Functions (`server/services/googleCalendar.js`, `server/tools/calendarTools.js`)
+
+| Function | File | Purpose |
+| :--- | :--- | :--- |
+| `createOAuthClient()` | `services/googleCalendar.js` | Creates a Google OAuth2 client from `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` |
+| `getGoogleAuthUrl(state)` | `services/googleCalendar.js` | Generates the Google OAuth consent URL with calendar & freebusy scopes |
+| `listEvents({ userId, startDate, endDate })` | `services/googleCalendar.js` | Fetches upcoming events from the user's primary Google Calendar |
+| `checkFreeTime({ userId, startDate, endDate })` | `services/googleCalendar.js` | Checks busy blocks on the user's primary calendar for a date range |
+| `createGoogleEvent(...)` | `services/googleCalendar.js` | Creates an event on Google Calendar (called after user confirms) |
+| `updateGoogleEvent(...)` | `services/googleCalendar.js` | Updates an existing event on Google Calendar (called after user confirms) |
+| `runListEvents(args, { userId })` | `tools/calendarTools.js` | Tool wrapper for `list_events` |
+| `runCheckFreeTime(args, { userId })` | `tools/calendarTools.js` | Tool wrapper for `check_free_time` |
+| `runCreateEvent(args, { userId, chatId, timezone })` | `tools/calendarTools.js` | Creates a `PendingAction` in MongoDB instead of writing directly |
+| `runUpdateEvent(args, { userId, chatId, timezone })` | `tools/calendarTools.js` | Creates a `PendingAction` in MongoDB for event updates |
+
+---
+
+### 5. Tool Registry & Memory Tool (`server/tools/index.js`, `server/tools/saveMemory.js`)
+
+| Function | File | Purpose |
+| :--- | :--- | :--- |
+| `getToolDefinitions()` | `tools/index.js` | Returns all 7 tool schemas passed to Groq (`save_memory`, `search_web`, `search_images`, `list_events`, `check_free_time`, `create_event`, `update_event`) |
+| `executeTool(name, rawArgs, context)` | `tools/index.js` | Parses tool JSON arguments and dispatches execution to the matching handler |
+| `runSaveMemory(args, { userId })` | `tools/saveMemory.js` | Upserts a key-value user memory in MongoDB |
 
 ---
 
